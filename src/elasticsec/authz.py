@@ -1,4 +1,14 @@
-"""Elasticsearch API key authorization: parse, authenticate, expand, grant, audit."""
+"""Elasticsearch API key authorization: parse, authenticate, expand, grant, audit.
+
+The pipeline is a strict five-stage chain:
+
+    parse -> authenticate -> expand -> grant -> audit
+
+Every stage validates its inputs against the task contract.  A failure at a
+stage returns a stage record that stops at that stage and never carries an
+audit record.  All matching is deterministic and the input documents are
+never mutated.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +19,13 @@ import re
 
 ERROR = "invalid api key authorization"
 STAGES = ("parse", "authenticate", "expand", "grant", "audit")
+
+# Privilege vocabulary.  The implication lattice is given by IMPLIED and is
+# closed transitively in ``grant``:
+#   all    -> read, write, manage and every other action
+#   read   -> search, get
+#   write  -> index, delete, update, create
+#   manage -> alias, settings
 PRIVILEGES = (
     "all",
     "read",
@@ -27,6 +44,7 @@ IMPLIED = {
     "all": {
         "read",
         "write",
+        "manage",
         "search",
         "get",
         "index",
@@ -37,35 +55,39 @@ IMPLIED = {
         "settings",
     },
     "read": {"search", "get"},
-    "write": {"delete", "update", "create"},
+    "write": {"index", "delete", "update", "create"},
     "manage": {"alias", "settings"},
 }
+
+# Shape and cardinality budgets from the authorization contract.
 MAX_ID = 20
 MAX_SECRET = 22
-MAX_PATTERNS = 17
+MAX_PATTERNS = 16
 MAX_DENY = 8
+MAX_PRIVILEGES = 16
 MAX_ROLES = 8
 MAX_KEYS = 32
 MAX_INDEX = 255
-MAX_PATTERN = 64
-KEY_ID = re.compile(r"^[A-Za-z0-9]{20}$")
-KEY_SECRET = re.compile(r"^[A-Za-z0-9_-]{22}$")
-INDEX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
-PATTERN = re.compile(r"^[a-z0-9.*_-]{1,64}$")
-ROLE_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
-B64 = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+
+KEY_ID_RE = re.compile(r"^[A-Za-z0-9]{20}$")
+KEY_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{22}$")
+# Index names start with a lowercase letter or digit; the remaining characters
+# are lowercase letters/digits plus '.', '-' and '_'; at most 255 chars.
+INDEX_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,254}$")
+# Glob patterns use only lowercase letters, digits and . * _ -.  A pattern may
+# contain any number of stars in any position (no length cap in the contract).
+PATTERN_RE = re.compile(r"^[a-z0-9.*_-]+$")
+ROLE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+# Whole-key outer encoding: standard Base64 alphabet with canonical padding.
+B64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 ROLE_KEYS = ("name", "patterns", "deny", "privileges")
 BUNDLE_KEYS = ("key", "registry", "roles", "index", "action")
+
+KEY_PAYLOAD_LEN = MAX_ID + 1 + MAX_SECRET  # id + one separator + secret
 
 
 def _fail():
     raise ValueError(ERROR)
-
-
-def _int(value, low, high):
-    if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
-        _fail()
-    return value
 
 
 def _mapping(value, keys):
@@ -74,14 +96,19 @@ def _mapping(value, keys):
     return value
 
 
-def _b64(value, low, high):
-    if not isinstance(value, str) or B64.match(value) is None:
+def _b64(value, length):
+    """Decode a whole-string standard Base64 value and require canonical form."""
+    if not isinstance(value, str) or B64_RE.match(value) is None:
         _fail()
     try:
         raw = base64.b64decode(value.encode("ascii"), validate=True)
     except (binascii.Error, ValueError, UnicodeEncodeError):
         _fail()
-    if not low <= len(raw) <= high:
+    if len(raw) != length:
+        _fail()
+    # The key must be the *standard* encoding of its payload: a spelling with
+    # non-canonical padding bits is not the encoding of that payload.
+    if base64.b64encode(raw) != value.encode("ascii"):
         _fail()
     return raw
 
@@ -95,7 +122,10 @@ def profile():
         "key_id_length": MAX_ID,
         "key_secret_length": MAX_SECRET,
         "max_patterns": MAX_PATTERNS,
+        "max_deny": MAX_DENY,
+        "max_privileges": MAX_PRIVILEGES,
         "max_roles": MAX_ROLES,
+        "max_keys": MAX_KEYS,
         "max_index": MAX_INDEX,
     }
 
@@ -115,16 +145,17 @@ def _rejected(stage, reason, id_=None, roles=None):
 
 
 def parse_key(api_key):
-    """Split a base64 API key into its identifier and secret."""
-    raw = _b64(api_key, MAX_ID + MAX_SECRET + 1, MAX_ID + MAX_SECRET + 1)
+    """Decode the whole standard-Base64 key and split id and secret."""
+    raw = _b64(api_key, KEY_PAYLOAD_LEN)
     try:
         text = raw.decode("ascii")
     except UnicodeDecodeError:
         _fail()
+    # Exactly one separator; any extra colon invalidates the key.
     if text.count(":") != 1:
         _fail()
     key_id, secret = text.split(":")
-    if KEY_ID.match(key_id) is None or KEY_SECRET.match(secret) is None:
+    if KEY_ID_RE.match(key_id) is None or KEY_SECRET_RE.match(secret) is None:
         _fail()
     return {
         "state": "parsed",
@@ -139,15 +170,20 @@ def parse_key(api_key):
 
 
 def authenticate(parsed, registry):
-    """Match the presented secret against the registered key material."""
+    """Match the presented secret against the registered key material.
+
+    An unknown identifier and a mismatched secret return the identical
+    ``bad_key`` record so the registry membership of an identifier is never
+    disclosed.
+    """
     if parsed.get("stage") != "parse":
         return parsed
     if not isinstance(registry, dict) or len(registry) > MAX_KEYS:
         _fail()
     for key_id, secret in registry.items():
-        if not isinstance(key_id, str) or KEY_ID.match(key_id) is None:
+        if not isinstance(key_id, str) or KEY_ID_RE.match(key_id) is None:
             _fail()
-        if not isinstance(secret, str) or KEY_SECRET.match(secret) is None:
+        if not isinstance(secret, str) or KEY_SECRET_RE.match(secret) is None:
             _fail()
     expected = registry.get(parsed["id"])
     if expected is None:
@@ -166,16 +202,31 @@ def authenticate(parsed, registry):
 
 
 def _matches(pattern, index):
-    """Glob match where every star, including the empty run, is honoured."""
-    if pattern.endswith("*"):
-        return index.startswith(pattern[:-1])
-    return pattern == index
+    """Glob match for one contract pattern.
+
+    ``*`` matches any run of characters, including the empty run, and is
+    honoured at the start, in the middle and at the end.  Every other
+    character (in particular ``.``) is literal.  Patterns reaching this helper
+    are already validated and contain no consecutive stars.
+    """
+    regex = "^" + "".join(
+        ".*" if ch == "*" else re.escape(ch) for ch in pattern
+    ) + "$"
+    return re.match(regex, index) is not None
+
+
+def _valid_pattern(item):
+    return (
+        isinstance(item, str)
+        and PATTERN_RE.match(item) is not None
+        and "**" not in item
+    )
 
 
 def _role(value):
     _mapping(value, ROLE_KEYS)
     name = value["name"]
-    if not isinstance(name, str) or ROLE_NAME.match(name) is None:
+    if not isinstance(name, str) or ROLE_NAME_RE.match(name) is None:
         _fail()
     patterns = value["patterns"]
     deny = value["deny"]
@@ -184,16 +235,20 @@ def _role(value):
         _fail()
     if not isinstance(deny, list) or len(deny) > MAX_DENY:
         _fail()
-    if not isinstance(privileges, list) or not 1 <= len(privileges) <= len(PRIVILEGES):
+    if not isinstance(privileges, list) or not 1 <= len(privileges) <= MAX_PRIVILEGES:
         _fail()
     if len(set(privileges)) != len(privileges):
         _fail()
-    for item in patterns + deny:
-        if not isinstance(item, str) or PATTERN.match(item) is None:
+    for item in patterns:
+        if not _valid_pattern(item):
+            _fail()
+    for item in deny:
+        if not _valid_pattern(item):
             _fail()
     for item in privileges:
         if item not in PRIVILEGES:
             _fail()
+    # Return fresh copies so caller documents are never mutated.
     return {
         "name": name,
         "patterns": list(patterns),
@@ -203,21 +258,30 @@ def _role(value):
 
 
 def expand(authenticated, roles, index):
-    """Select the roles whose patterns cover the index and survive their deny list."""
+    """Select roles covering the index, applying deny precedence.
+
+    A role is counted only when at least one allow pattern matches the index
+    and none of its deny patterns matches.  A role that hits any deny pattern
+    is dropped entirely; deny always wins over allow.  If no role survives the
+    expansion the stage rejects with ``no_matching_role``.
+    """
     if authenticated.get("stage") != "authenticate":
         return authenticated
-    if not isinstance(index, str) or INDEX.match(index) is None:
+    if not isinstance(index, str) or INDEX_RE.match(index) is None:
         _fail()
     if not isinstance(roles, list) or not 1 <= len(roles) <= MAX_ROLES:
         _fail()
     matched = []
-    granted = []
-    for raw in roles:
-        role = _role(raw)
+    for raw_role in roles:
+        role = _role(raw_role)
         if not any(_matches(pattern, index) for pattern in role["patterns"]):
             continue
+        if any(_matches(pattern, index) for pattern in role["deny"]):
+            # Deny precedence: the whole role is excluded.
+            continue
         matched.append(role)
-        granted.append(role["privileges"])
+    if not matched:
+        return _rejected("expand", "no_matching_role", authenticated["id"])
     return {
         "state": "expanded",
         "stage": "expand",
@@ -230,8 +294,21 @@ def expand(authenticated, roles, index):
     }
 
 
+def _closure(privileges):
+    """Transitive closure of granted privileges over the implication lattice."""
+    closed = set()
+    pending = list(privileges)
+    while pending:
+        privilege = pending.pop()
+        if privilege in closed:
+            continue
+        closed.add(privilege)
+        pending.extend(IMPLIED.get(privilege, ()))
+    return sorted(closed)
+
+
 def grant(expanded):
-    """Close the granted privileges over the lattice."""
+    """Close the granted privileges over the implication lattice."""
     if expanded.get("stage") != "expand":
         return expanded
     collected = []
@@ -239,13 +316,6 @@ def grant(expanded):
         for privilege in role["privileges"]:
             if privilege not in collected:
                 collected.append(privilege)
-    closure = []
-    for privilege in collected:
-        if privilege not in closure:
-            closure.append(privilege)
-        for implied in PRIVILEGES:
-            if implied in IMPLIED.get(privilege, ()) and implied not in closure:
-                closure.append(implied)
     return {
         "state": "granted",
         "stage": "grant",
@@ -253,7 +323,7 @@ def grant(expanded):
         "id": expanded["id"],
         "index": expanded["index"],
         "roles": expanded["roles"],
-        "privileges": closure,
+        "privileges": _closure(collected),
         "audit": [],
     }
 
@@ -280,7 +350,10 @@ def check(granted, action):
 
 
 def audit(allowed):
-    """Emit the audit record for an allowed action."""
+    """Emit the audit record for an allowed action.
+
+    Privileges and role names are both emitted in lexicographic order.
+    """
     if allowed.get("state") != "allowed":
         return allowed
     state = dict(allowed)
@@ -291,8 +364,8 @@ def audit(allowed):
             "id": allowed["id"],
             "index": allowed["index"],
             "action": allowed["action"],
-            "privileges": list(allowed["privileges"]),
-            "roles": sorted(item["name"] for item in allowed["roles"]),
+            "privileges": sorted(allowed["privileges"]),
+            "roles": sorted(role["name"] for role in allowed["roles"]),
         }
     ]
     return state
